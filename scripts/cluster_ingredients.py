@@ -9,8 +9,7 @@ Takes verified JSONL from verify_crf.py and normalizes ingredient names
 by clustering similar names and selecting canonical representatives.
 
 Usage:
-    uv run scripts/cluster_ingredients.py verified.jsonl -o normalized.jsonl -t 0.30
-    uv run scripts/cluster_ingredients.py verified.jsonl --compare  # threshold comparison
+    uv run scripts/cluster_ingredients.py verified.jsonl -o normalized.jsonl
 """
 
 import argparse
@@ -33,9 +32,6 @@ QUALIFIERS = [
     "trimmed", "rinsed", "drained", "packed", "sifted", "melted", "softened",
     "chilled", "room temperature", "hot", "cold", "warm", "boiling",
 ]
-
-THRESHOLDS = [0.30, 0.40, 0.50, 0.60, 0.70]
-
 
 class ClusterResult(NamedTuple):
     threshold: float
@@ -142,43 +138,6 @@ def cluster_at_threshold(
     )
 
 
-def find_interesting_example(result: ClusterResult) -> tuple[str, list[str]]:
-    """Find an interesting multi-member cluster for display."""
-    # Prefer clusters with 3-8 members
-    candidates = [(k, v) for k, v in result.clusters.items() if 3 <= len(v) <= 8]
-    if candidates:
-        # Return the one with most members in preferred range
-        candidates.sort(key=lambda x: len(x[1]), reverse=True)
-        return candidates[0]
-
-    # Fallback: largest cluster
-    largest = max(result.clusters.items(), key=lambda x: len(x[1]))
-    return largest
-
-
-def print_comparison_table(results: list[ClusterResult], console: Console) -> None:
-    """Print markdown comparison table."""
-    console.print("\n## Clustering Results\n")
-    console.print("| Threshold | Clusters | Avg Size | Max Size | Single-item | Example: canonical -> [variants] |")
-    console.print("|-----------|----------|----------|----------|-------------|----------------------------------|")
-
-    for r in results:
-        canonical, members = find_interesting_example(r)
-        # Truncate example for display
-        if len(members) > 4:
-            example_members = members[:3] + [f"...+{len(members)-3} more"]
-        else:
-            example_members = members
-        example = f"{canonical} -> {example_members}"
-        if len(example) > 60:
-            example = example[:57] + "..."
-
-        console.print(
-            f"| {r.threshold:.2f}      | {r.num_clusters:>8} | {r.avg_size:>8.1f} | "
-            f"{r.max_size:>8} | {r.single_item_count:>11} | {example} |"
-        )
-
-
 def print_detailed_clusters(result: ClusterResult, console: Console, min_size: int = 3) -> None:
     """Print detailed view of clusters above a minimum size."""
     console.print(f"\n### Threshold {result.threshold:.2f} Details\n")
@@ -241,16 +200,12 @@ def main():
     )
     parser.add_argument("input", type=Path, help="Verified JSONL from verify_crf.py")
     parser.add_argument(
-        "--threshold", "-t", type=float, default=0.30,
-        help="Distance threshold for clustering (default: 0.30)"
+        "--threshold", "-t", type=float, default=0.25,
+        help="Distance threshold for clustering (default: 0.25)"
     )
     parser.add_argument(
         "--output", "-o", type=Path, default=Path("normalized.jsonl"),
         help="Output JSONL file (default: normalized.jsonl)"
-    )
-    parser.add_argument(
-        "--compare", action="store_true",
-        help="Compare multiple thresholds instead of normalizing"
     )
     parser.add_argument(
         "--mapping", type=Path,
@@ -277,54 +232,31 @@ def main():
         embeddings = model.encode(ingredients, show_progress_bar=False)
         progress.update(task, completed=len(ingredients))
 
-    if args.compare:
-        # Comparison mode
-        console.print(f"\n[bold]Comparing thresholds: {THRESHOLDS}[/bold]")
-        results = []
+    # Cluster
+    console.print(f"\n[bold]Clustering at threshold {args.threshold}...[/bold]")
+    result = cluster_at_threshold(embeddings, ingredients, frequency, args.threshold)
 
-        with Progress() as progress:
-            task = progress.add_task("Clustering...", total=len(THRESHOLDS))
-            for t in THRESHOLDS:
-                result = cluster_at_threshold(embeddings, ingredients, frequency, t)
-                results.append(result)
-                progress.advance(task)
+    console.print(f"Results: {result.num_clusters} clusters, avg size {result.avg_size:.1f}")
+    print_detailed_clusters(result, console, min_size=3)
 
-        print_comparison_table(results, console)
+    # Build mapping and normalize
+    mapping = build_ingredient_mapping(result.clusters)
+    normalized_records, num_changed = normalize_records(records, mapping)
 
-        # Print details for middle threshold (0.50)
-        mid_result = results[len(results) // 2]
-        print_detailed_clusters(mid_result, console)
+    # Write output
+    with open(args.output, "w", encoding="utf-8") as f:
+        for record in normalized_records:
+            f.write(json.dumps(record) + "\n")
 
-        console.print("\n#### Observations")
-        console.print("- Lower threshold = fewer, larger clusters")
-        console.print("- Higher threshold = more, smaller clusters")
-        console.print("- Tune based on your grouping needs")
-    else:
-        # Normalization mode
-        console.print(f"\n[bold]Clustering at threshold {args.threshold}...[/bold]")
-        result = cluster_at_threshold(embeddings, ingredients, frequency, args.threshold)
+    console.print(f"\n[green]Normalized {len(normalized_records)} records to {args.output}[/green]")
+    console.print(f"  Records with normalized ingredients: {num_changed}")
+    console.print(f"  Unique clusters: {result.num_clusters}")
 
-        console.print(f"Results: {result.num_clusters} clusters, avg size {result.avg_size:.1f}")
-        print_detailed_clusters(result, console, min_size=3)
-
-        # Build mapping and normalize
-        mapping = build_ingredient_mapping(result.clusters)
-        normalized_records, num_changed = normalize_records(records, mapping)
-
-        # Write output
-        with open(args.output, "w", encoding="utf-8") as f:
-            for record in normalized_records:
-                f.write(json.dumps(record) + "\n")
-
-        console.print(f"\n[green]Normalized {len(normalized_records)} records to {args.output}[/green]")
-        console.print(f"  Records with normalized ingredients: {num_changed}")
-        console.print(f"  Unique clusters: {result.num_clusters}")
-
-        # Optionally save mapping
-        if args.mapping:
-            with open(args.mapping, "w", encoding="utf-8") as f:
-                json.dump(result.clusters, f, indent=2)
-            console.print(f"  Cluster mapping saved to {args.mapping}")
+    # Optionally save mapping
+    if args.mapping:
+        with open(args.mapping, "w", encoding="utf-8") as f:
+            json.dump(result.clusters, f, indent=2)
+        console.print(f"  Cluster mapping saved to {args.mapping}")
 
 
 if __name__ == "__main__":
