@@ -9,10 +9,19 @@ data/
 .venv/
 __pycache__/
 *.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
 
 # IDE
 .idea/
 .vscode/
 
+# Claude Code local settings
+.claude/
+
 # Misc
 .DS_Store
+*.log
+.ruff_cache
